@@ -13,6 +13,9 @@ struct WqxRom {
 typedef struct WqxRom WqxRom;
 extern void Initialize(WqxRom);
 extern void Reset();
+// Power-cycles the machine but keeps the in-memory flash (unlike Reset,
+// which reloads flash from disk).
+extern void ColdBoot();
 extern void SetKey(uint8_t, bool);
 extern void RunTimeSlice(uint32_t, bool);
 extern bool CopyLcdBuffer(uint8_t*);

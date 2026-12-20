@@ -748,6 +748,10 @@ void Reset() {
 	ResetStates();
 }
 
+void ColdBoot() {
+	ResetStates();
+}
+
 void LoadStates(){
 	ResetStates();
 	FILE* file = fopen(nc1020_rom.statesPath.c_str(), "rb");

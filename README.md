@@ -2,9 +2,58 @@
 
 A 文曲星 Simulator that you can play 黄金英雄坛说. 
 
-This is a cross platform port where SDL2 is the only dependency.
+This is a cross platform port where SDL3 is the only dependency.
 
-Key binding can be found in `main.cpp`.
+## Build and run
+
+```sh
+brew install sdl3        # or your platform's SDL3 package
+make
+./nc1020                 # options: --scale N, --data DIR
+```
+
+`obj_lu.bin` and `nc1020.fls` must be in the current directory (or in `--data DIR`).
+
+On first start (no `nc1020.sts` yet) the emulator boots straight into 黄金英雄坛说.
+On later starts it resumes the saved state.
+
+## Keys
+
+| Key | NC1020 |
+|---|---|
+| Arrows | arrows |
+| J / Enter | 输入 (confirm) |
+| K | 跳出 (back) |
+| U | F1 (飞行) |
+| I | F4 (menu) |
+| Space | 应用程序 |
+| Keypad Enter | main screen |
+| Y / 0 | X / Y |
+| H / L | Page Up / Page Down |
+| Esc | power |
+
+| Key | Emulator |
+|---|---|
+| Tab (hold) | fast-forward |
+| F2 | save state (RAM + flash) |
+| F4 | load state |
+| F5 | restart straight into the game (the previous state is backed up to `nc1020.sts.bak`) |
+| Backspace | save and quit |
+
+Gamepads work too: D-pad, A/B = confirm/back, X/Y = 飞行/menu, Start/Back = main screen/应用程序,
+shoulders = page up/down, right trigger = fast-forward.
+
+Bindings are tables at the top of `main.cpp`.
+
+## Tests
+
+```sh
+make test
+```
+
+This runs Klaus Dormann's 6502 functional test against the CPU core (downloaded on first use)
+and a scripted boot-and-play session whose LCD hashes must match `tests/regress.expected`.
+`tools/headless.cpp` is the script-driven, UI-less driver used for that; see the comment at its top.
 
 This keybinding is optimized for the GameShell console offered from ClockworkPi.
 
@@ -16,9 +65,11 @@ With that said, PRs are very welcomed --- if you have great new features impleme
 
 Tips: 
 
-1. You can also install it on your PC, and mount your GameShell as sshfs/NFS/samba drive so you can access the flash and state files on both machines. With some slight modification to the code you can 打坐 in demand on your PC with at least 200X speed.
+1. You can also install it on your PC, and mount your GameShell as sshfs/NFS/samba drive so you can access the flash and state files on both machines. Hold Tab to fast-forward when you 打坐.
 
-2. The rom I found on the internet seems too have issue saving your 物品 in the game. So just remember don't exit the game along the way. Instead on relying on the game's functionality of saving to flash, you can just simply relying on emulator's `Shift+Menu` to save the entire state instead. 
+2. The rom I found on the internet seems too have issue saving your 物品 in the game.
+   In the game's own 存档 the game reports 存档失败 without ever issuing a flash write command:
+   it fails a check of its own beforehand, so this is not the emulator's flash emulation dropping data. So just remember don't exit the game along the way. Instead on relying on the game's functionality of saving to flash, you can just simply relying on emulator's `Shift+Menu` to save the entire state instead. 
 
 3. You can slightly modify the code to enable key bindings to do `git commit` and `git reset` for the flash and state files, so you can save your playing history and quickly jump among all previous stages.
 

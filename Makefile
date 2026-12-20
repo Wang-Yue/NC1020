@@ -1,8 +1,8 @@
 CXX ?= c++
 CXXFLAGS ?= -O2
 CXXFLAGS += -std=c++17
-SDL_CFLAGS := $(shell pkg-config --cflags sdl2)
-SDL_LIBS := $(shell pkg-config --libs sdl2)
+SDL_CFLAGS := $(shell pkg-config --cflags sdl3)
+SDL_LIBS := $(shell pkg-config --libs sdl3)
 
 all: nc1020
 
