@@ -84,6 +84,8 @@ static WqxRom nc1020_rom;
 
 static uint8_t rom_buff[ROM_SIZE];
 static uint8_t nor_buff[NOR_SIZE];
+// Bumped on every program/erase, so the frontend can persist game saves.
+static uint32_t nor_write_count = 0;
 
 static uint8_t* rom_volume0[0x100];
 static uint8_t* rom_volume1[0x100];
@@ -456,14 +458,33 @@ void LoadNor(){
 	fclose(file);
 }
 
-void SaveNor(){
+// Writes to a temporary file and renames it over the target, so a crash or
+// power loss mid-write never leaves a truncated flash or state file behind.
+static bool WriteFileAtomically(const string& path, const void* data, size_t size){
+	string temp_path = path + ".tmp";
+	FILE* file = fopen(temp_path.c_str(), "wb");
+	if (file == NULL) {
+		return false;
+	}
+	bool ok = fwrite(data, 1, size, file) == size;
+	ok = fclose(file) == 0 && ok;
+	if (!ok || rename(temp_path.c_str(), path.c_str()) != 0) {
+		remove(temp_path.c_str());
+		return false;
+	}
+	return true;
+}
+
+bool SaveNor(){
 	uint8_t* temp_buff = (uint8_t*)malloc(NOR_SIZE);
-	FILE* file = fopen(nc1020_rom.norFlashPath.c_str(), "wb");
 	ProcessBinary(temp_buff, nor_buff, NOR_SIZE);
-	fwrite(temp_buff, 1, NOR_SIZE, file);
-	fflush(file);
+	bool ok = WriteFileAtomically(nc1020_rom.norFlashPath, temp_buff, NOR_SIZE);
 	free(temp_buff);
-	fclose(file);
+	return ok;
+}
+
+uint32_t NorWriteCount(){
+	return nor_write_count;
 }
 
 #ifdef NC1020_CPU_TEST
@@ -601,6 +622,7 @@ inline void Store(uint16_t addr, uint8_t value) {
             }
         } else if (fp_type == 2) {
             bank[addr - 0x4000] &= value;
+            nor_write_count++;
             fp_step = 4;
             return;
         } else if (fp_type == 4) {
@@ -625,6 +647,7 @@ inline void Store(uint16_t addr, uint8_t value) {
         	for (uint32_t i=0; i<0x20; i++) {
                 memset(nor_banks[i], 0xFF, 0x8000);
             }
+            nor_write_count++;
             if (fp_type == 5) {
                 memset(fp_buff, 0xFF, 0x100);
             }
@@ -634,6 +657,7 @@ inline void Store(uint16_t addr, uint8_t value) {
         if (fp_type == 3) {
             if (value == 0x30) {
                 memset(bank + (addr - (addr % 0x800) - 0x4000), 0xFF, 0x800);
+                nor_write_count++;
                 fp_step = 6;
                 return;
             }
@@ -767,16 +791,11 @@ void LoadStates(){
 }
 
 bool SaveStatesTo(const string& path){
-	FILE* file = fopen(path.c_str(), "wb");
-	if (file == NULL) {
-		return false;
-	}
-	bool ok = fwrite(&nc1020_states, 1, sizeof(nc1020_states), file) == sizeof(nc1020_states);
-	return fclose(file) == 0 && ok;
+	return WriteFileAtomically(path, &nc1020_states, sizeof(nc1020_states));
 }
 
-void SaveStates(){
-	SaveStatesTo(nc1020_rom.statesPath);
+bool SaveStates(){
+	return SaveStatesTo(nc1020_rom.statesPath);
 }
 
 void LoadNC1020(){
@@ -784,9 +803,9 @@ void LoadNC1020(){
 	LoadStates();
 }
 
-void SaveNC1020(){
-	SaveNor();
-	SaveStates();
+bool SaveNC1020(){
+	bool nor_ok = SaveNor();
+	return SaveStates() && nor_ok;
 }
 
 void SetKey(uint8_t key_id, bool down_or_up){

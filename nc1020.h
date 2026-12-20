@@ -20,8 +20,11 @@ extern void SetKey(uint8_t, bool);
 extern void RunTimeSlice(uint32_t, bool);
 extern bool CopyLcdBuffer(uint8_t*);
 extern void LoadNC1020();
-extern void SaveNC1020();
+// Writes flash and state together (each atomically); false on any I/O error.
+extern bool SaveNC1020();
 extern bool SaveStatesTo(const std::string&);
+// Counts flash program/erase operations since start-up.
+extern uint32_t NorWriteCount();
 #ifdef NC1020_CPU_TEST
 extern uint8_t* TestMemory();
 extern void TestReset(uint16_t pc);

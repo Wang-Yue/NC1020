@@ -29,6 +29,8 @@ constexpr int kDefaultScale = 2;
 constexpr uint64_t kMaxCatchUpNs = 100 * 1000000ull;
 // Real time budget per frame spent emulating while fast-forwarding.
 constexpr uint64_t kFastForwardBudgetNs = 12 * 1000000ull;
+// Wall time without flash writes before an autosave.
+constexpr uint64_t kAutosaveDelayNs = 1000 * 1000000ull;
 
 constexpr uint32_t kOnColor = 0xFF000000;   // black (XRGB8888)
 constexpr uint32_t kOffColor = 0xFFFFFFFF;  // white
@@ -131,6 +133,11 @@ struct App {
   uint64_t last_ns = 0;
   uint64_t pending_ns = 0;
   uint64_t screenshot_at_ns = 0;  // 0 = no screenshot requested
+  // Autosave: the game's own 存档 only changes the emulated flash in memory,
+  // so write flash+state to disk once the game has stopped writing flash.
+  uint32_t seen_nor_writes = 0;
+  bool nor_dirty = false;
+  uint64_t nor_changed_ns = 0;
   std::string screenshot_path;
   uint8_t lcd[kScreenWidth * kScreenHeight / 8] = {};
   uint32_t pixels[kScreenWidth * kScreenHeight] = {};
@@ -163,9 +170,28 @@ void BootIntoGame() {
   }
 }
 
-void SaveAll(const App& app) {
-  wqx::SaveNC1020();
-  SDL_Log("Saved state to %s", app.states_path.c_str());
+// Flash and state are always written as a pair: the OS caches filesystem
+// pointers in RAM, so a state file restored with a different flash file
+// makes the game's own 存档 fail.
+void SaveAll(App& app) {
+  if (wqx::SaveNC1020()) {
+    SDL_Log("Saved flash and state to %s", app.states_path.c_str());
+  } else {
+    SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Saving flash/state failed");
+  }
+  app.seen_nor_writes = wqx::NorWriteCount();
+  app.nor_dirty = false;
+}
+
+void AutosaveIfFlashChanged(App& app, uint64_t now) {
+  uint32_t writes = wqx::NorWriteCount();
+  if (writes != app.seen_nor_writes) {
+    app.seen_nor_writes = writes;
+    app.nor_dirty = true;
+    app.nor_changed_ns = now;
+  } else if (app.nor_dirty && now - app.nor_changed_ns >= kAutosaveDelayNs) {
+    SaveAll(app);
+  }
 }
 
 void Render(App& app) {
@@ -295,6 +321,8 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event) {
         if (FileExists(app.states_path)) {
           // Restores flash and RAM together, as saved by F2.
           wqx::LoadNC1020();
+          app.seen_nor_writes = wqx::NorWriteCount();
+          app.nor_dirty = false;
           SDL_Log("Loaded state from %s", app.states_path.c_str());
         } else {
           SDL_Log("No saved state at %s", app.states_path.c_str());
@@ -358,6 +386,7 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
     }
   }
 
+  if (!app.screenshot_at_ns) AutosaveIfFlashChanged(app, now);
   Render(app);
   if (app.screenshot_at_ns && now >= app.screenshot_at_ns) {
     // Read back the frame before presenting it.

@@ -67,9 +67,11 @@ Tips:
 
 1. You can also install it on your PC, and mount your GameShell as sshfs/NFS/samba drive so you can access the flash and state files on both machines. Hold Tab to fast-forward when you 打坐.
 
-2. The rom I found on the internet seems too have issue saving your 物品 in the game.
-   In the game's own 存档 the game reports 存档失败 without ever issuing a flash write command:
-   it fails a check of its own beforehand, so this is not the emulator's flash emulation dropping data. So just remember don't exit the game along the way. Instead on relying on the game's functionality of saving to flash, you can just simply relying on emulator's `Shift+Menu` to save the entire state instead. 
+2. The game's own 存档 works: it writes GMUDSAVEFILE to the emulated flash, and the frontend
+   writes flash and state to disk about a second after the game stops writing flash (and again on quit),
+   so an in-game save survives a crash or power-off. Keep `nc1020.fls` and `nc1020.sts` together:
+   the OS caches filesystem pointers in RAM, so restoring a state file next to a different flash file
+   makes the next 存档 report 存档失败. F2/F4 save and load both files as a pair.
 
 3. You can slightly modify the code to enable key bindings to do `git commit` and `git reset` for the flash and state files, so you can save your playing history and quickly jump among all previous stages.
 
