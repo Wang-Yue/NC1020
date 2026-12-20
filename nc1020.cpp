@@ -19,6 +19,7 @@ namespace wqx {
     const uint32_t CYCLES_TIMER1_SPEED_UP = CYCLES_SECOND / TIMER1_FREQ / 20;
     // cpu cycles per ms (1/1000 s).
     const uint32_t CYCLES_MS = CYCLES_SECOND / 1000;
+    static_assert(CYCLES_SECOND == kCpuHz, "nc1020.h advertises the CPU clock");
     
     static const uint32_t ROM_SIZE = 0x8000 * 0x300;
     static const uint32_t NOR_SIZE = 0x8000 * 0x20;
@@ -244,6 +245,35 @@ void IO_API WriteXX(uint8_t addr, uint8_t value){
     ram_io[addr] = value;
 }
 
+// Beeper: bit 7 of port $18 drives the speaker directly; the OS makes
+// tones by toggling it in timed loops. Level changes are recorded with the
+// CPU cycle (within the current time slice) they happened at so the frontend can turn them into audio.
+static const uint32_t* slice_cycles = NULL;  // RunTimeSlice's cycle counter
+static bool beeper_level = false;
+static BeeperEdge beeper_edges[kMaxBeeperEdges];
+static size_t beeper_edge_count = 0;
+
+void IO_API Write18(uint8_t addr, uint8_t value){
+    ram_io[addr] = value;
+    bool level = (value & 0x80) != 0;
+    if (level == beeper_level) return;
+    beeper_level = level;
+    if (slice_cycles && beeper_edge_count < kMaxBeeperEdges) {
+        beeper_edges[beeper_edge_count].cycle = *slice_cycles;
+        beeper_edges[beeper_edge_count].level = level;
+        beeper_edge_count++;
+    }
+}
+
+const BeeperEdge* BeeperEdges(size_t* count){
+    *count = beeper_edge_count;
+    return beeper_edges;
+}
+
+bool BeeperLevel(){
+    return beeper_level;
+}
+
 
 // switch bank.
 void IO_API Write00(uint8_t addr, uint8_t value){
@@ -449,6 +479,18 @@ void LoadRom(){
 	fclose(file);
 }
 
+// Reads a whole file of exactly `size` bytes; false if it is missing or
+// has a different size.
+static bool ReadExactly(const string& path, void* data, size_t size){
+	FILE* file = fopen(path.c_str(), "rb");
+	if (file == NULL) {
+		return false;
+	}
+	bool ok = fread(data, 1, size, file) == size && fgetc(file) == EOF;
+	fclose(file);
+	return ok;
+}
+
 void LoadNor(){
 	uint8_t* temp_buff = (uint8_t*)malloc(NOR_SIZE);
 	FILE* file = fopen(nc1020_rom.norFlashPath.c_str(), "rb");
@@ -475,12 +517,16 @@ static bool WriteFileAtomically(const string& path, const void* data, size_t siz
 	return true;
 }
 
-bool SaveNor(){
+static bool SaveNorTo(const string& path){
 	uint8_t* temp_buff = (uint8_t*)malloc(NOR_SIZE);
 	ProcessBinary(temp_buff, nor_buff, NOR_SIZE);
-	bool ok = WriteFileAtomically(nc1020_rom.norFlashPath, temp_buff, NOR_SIZE);
+	bool ok = WriteFileAtomically(path, temp_buff, NOR_SIZE);
 	free(temp_buff);
 	return ok;
+}
+
+bool SaveNor(){
+	return SaveNorTo(nc1020_rom.norFlashPath);
 }
 
 uint32_t NorWriteCount(){
@@ -702,6 +748,7 @@ void Initialize(WqxRom rom) {
 	io_write[0x0A] = Write0A;
 	io_write[0x0D] = Write0D;
 	io_write[0x0F] = Write0F;
+	io_write[0x18] = Write18;
 	io_write[0x20] = Write20;
 	io_write[0x23] = Write23;
 	io_write[0x3F] = Write3F;
@@ -806,6 +853,30 @@ void LoadNC1020(){
 bool SaveNC1020(){
 	bool nor_ok = SaveNor();
 	return SaveStates() && nor_ok;
+}
+
+bool SaveNC1020To(const string& states_path, const string& nor_path){
+	bool nor_ok = SaveNorTo(nor_path);
+	return SaveStatesTo(states_path) && nor_ok;
+}
+
+bool LoadNC1020From(const string& states_path, const string& nor_path){
+	// Read both files first so that a missing or damaged one leaves the
+	// running machine untouched.
+	uint8_t* nor_data = (uint8_t*)malloc(NOR_SIZE);
+	nc1020_states_t* states = (nc1020_states_t*)malloc(sizeof(nc1020_states_t));
+	bool ok = ReadExactly(nor_path, nor_data, NOR_SIZE) &&
+		ReadExactly(states_path, states, sizeof(nc1020_states_t)) &&
+		states->version == VERSION;
+	if (ok) {
+		ProcessBinary(nor_buff, nor_data, NOR_SIZE);
+		ResetStates();
+		memcpy(&nc1020_states, states, sizeof(nc1020_states_t));
+		SwitchVolume();
+	}
+	free(states);
+	free(nor_data);
+	return ok;
 }
 
 void SetKey(uint8_t key_id, bool down_or_up){
@@ -929,6 +1000,8 @@ void PrintProfile() {
 void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 	uint32_t end_cycles = time_slice * CYCLES_MS;
 	uint32_t cycles = wqx::cycles;
+	beeper_edge_count = 0;
+	slice_cycles = &cycles;
 	uint16_t reg_pc = wqx::reg_pc;
 	uint8_t reg_a = wqx::reg_a;
 	uint8_t reg_ps = wqx::reg_ps;
@@ -2987,6 +3060,7 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 //#endif
 	}
 
+	slice_cycles = NULL;
 	cycles -= end_cycles;
 	timer0_cycles -= end_cycles;
 	timer1_cycles -= end_cycles;
