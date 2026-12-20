@@ -23,25 +23,35 @@ On later starts it resumes the saved state.
 |---|---|
 | Arrows | arrows |
 | J / Enter | 输入 (confirm) |
-| K | 跳出 (back) |
+| K / Esc | 跳出 (back) |
 | U | F1 (飞行) |
 | I | F4 (menu) |
 | Space | 应用程序 |
 | Keypad Enter | main screen |
 | Y / 0 | X / Y |
 | H / L | Page Up / Page Down |
-| Esc | power |
+| F12 | power (Esc used to be power; it is now back, so it can't switch the machine off by accident) |
 
 | Key | Emulator |
 |---|---|
+| F1 | key help (pauses the game; any key closes it) |
 | Tab (hold) | fast-forward |
 | F2 | save state (RAM + flash) |
+| F3 | next LCD color theme |
 | F4 | load state |
 | F5 | restart straight into the game (the previous state is backed up to `nc1020.sts.bak`) |
+| F6 | pixel grid on/off (shown when each LCD pixel is at least 3x3) |
+| F11 / Alt+Enter | fullscreen |
 | Backspace | save and quit |
 
 Gamepads work too: D-pad, A/B = confirm/back, X/Y = 飞行/menu, Start/Back = main screen/应用程序,
-shoulders = page up/down, right trigger = fast-forward.
+shoulders = page up/down, right trigger = fast-forward, Guide = key help.
+
+Saves, loads and autosaves are confirmed by a short message at the bottom of the window.
+The window opens at the largest whole-number scale that fits about 60% of the screen
+(`--scale N` overrides it) and keeps LCD pixels square at any size. Theme, pixel grid and
+fullscreen are remembered in `settings.ini` in the per-user preference directory
+(`~/Library/Application Support/nc1020/NC1020/` on macOS).
 
 Bindings are tables at the top of `main.cpp`.
 
