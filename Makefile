@@ -1,9 +1,26 @@
+CXX ?= c++
+CXXFLAGS ?= -O2
+CXXFLAGS += -std=c++17
+SDL_CFLAGS := $(shell pkg-config --cflags sdl2)
+SDL_LIBS := $(shell pkg-config --libs sdl2)
+
 all: nc1020
-main.o: main.cpp nc1020.h
-	c++ -O2 -c main.cpp
-nc1020.o: nc1020.cpp nc1020.h
-	c++ -O2 -c nc1020.cpp
-nc1020: main.o nc1020.o
-	c++ -O2 -o nc1020 nc1020.o main.o -lSDL2
+
+nc1020: main.cpp nc1020.cpp nc1020.h
+	$(CXX) $(CXXFLAGS) $(SDL_CFLAGS) -o $@ main.cpp nc1020.cpp $(SDL_LIBS)
+
+build/headless: tools/headless.cpp nc1020.cpp nc1020.h
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -o $@ tools/headless.cpp nc1020.cpp
+
+build/cpu_test: tests/cpu_test.cpp nc1020.cpp nc1020.h
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -DNC1020_CPU_TEST -o $@ tests/cpu_test.cpp nc1020.cpp
+
+test:
+	tests/run.sh
+
 clean:
-	rm main.o nc1020.o nc1020
+	rm -rf build nc1020
+
+.PHONY: all test clean

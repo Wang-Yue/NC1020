@@ -18,6 +18,15 @@ extern void RunTimeSlice(uint32_t, bool);
 extern bool CopyLcdBuffer(uint8_t*);
 extern void LoadNC1020();
 extern void SaveNC1020();
+extern bool SaveStatesTo(const std::string&);
+#ifdef NC1020_CPU_TEST
+extern uint8_t* TestMemory();
+extern void TestReset(uint16_t pc);
+extern bool TestRunUntilTrap(uint32_t max_slices, uint16_t* trap_pc);
+#endif
+#ifdef NC1020_PROFILE
+extern void PrintProfile();
+#endif
 
 }
 

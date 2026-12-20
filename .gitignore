@@ -1,0 +1,5 @@
+/build/
+/tests/klaus/
+*.o
+/nc1020
+/nc1020.sts

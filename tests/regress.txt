@@ -1,0 +1,140 @@
+# Regression script for tools/headless: cold boot -> launch 黄金英雄坛说 -> play.
+# Run with states "-" (cold boot). Prints an LCD hash after each step.
+run 3000
+hash
+key 0E 300   # 应用程序
+run 1000
+hash
+key 1D 300   # select 黄金英雄坛说
+run 3000
+hash
+key 1D 300   # launch
+run 3000
+hash
+key 1D 300
+run 3000
+hash
+key 1D 300   # character select -> name prompt
+run 3000
+hash
+key 31 200   # type "x"
+run 500
+key 1D 300
+run 3000
+hash
+key 1D 300
+run 2000
+key 1D 300
+run 2000
+key 1D 300
+run 2000
+hash
+key 1F 150
+hash
+key 1F 150
+hash
+key 1F 150
+hash
+key 1F 150
+hash
+key 1F 150
+hash
+key 1B 150
+hash
+key 1B 150
+hash
+key 1B 150
+hash
+key 3F 150
+hash
+key 3F 150
+hash
+key 1A 150
+hash
+key 1F 150
+hash
+key 1F 150
+hash
+key 1F 150
+hash
+key 1F 150
+hash
+key 1F 150
+hash
+key 1F 150
+hash
+key 1F 150
+hash
+key 1F 150
+hash
+key 1A 150
+hash
+key 1A 150
+hash
+key 1A 150
+hash
+key 1B 150
+hash
+key 1B 150
+hash
+key 13 300   # menu
+run 1000
+hash
+key 1B 200
+hash
+key 1D 300
+run 1000
+hash
+key 3B 300
+run 1000
+hash
+key 3B 300
+run 1000
+hash
+run 60000    # idle a minute of emulated time
+hash
+key 3F 150
+hash
+key 3F 150
+hash
+key 3F 150
+hash
+key 3F 150
+hash
+key 3F 150
+hash
+key 3F 150
+hash
+key 1B 150
+hash
+key 1B 150
+hash
+key 1B 150
+hash
+key 1B 150
+hash
+key 1F 150
+hash
+key 1F 150
+hash
+key 1A 150
+hash
+key 1A 150
+hash
+key 1A 150
+hash
+key 1A 150
+hash
+key 1A 150
+hash
+key 1A 150
+hash
+key 3F 150
+hash
+key 3F 150
+hash
+key 3F 150
+hash
+key 3F 150
+hash
+dump build/regress_end.pbm

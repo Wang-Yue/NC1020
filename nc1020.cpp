@@ -105,7 +105,15 @@ static uint8_t& reg_y = nc1020_states.cpu.reg_y;
 static uint8_t& reg_sp = nc1020_states.cpu.reg_sp;
 
 static uint8_t* ram_buff = nc1020_states.ram;
+#ifdef NC1020_CPU_TEST
+// CPU test mode: a flat 64K address space with no IO, banking or timers.
+static uint8_t test_mem[0x10000];
+static uint8_t* stack = test_mem + 0x100;
+static bool test_trapped;
+static uint16_t test_last_pc;
+#else
 static uint8_t* stack = ram_buff + 0x100;
+#endif
 static uint8_t* ram_io = ram_buff;
 static uint8_t* ram_40 = ram_buff + 0x40;
 static uint8_t* ram_page0 = ram_buff;
@@ -458,6 +466,47 @@ void SaveNor(){
 	fclose(file);
 }
 
+#ifdef NC1020_CPU_TEST
+inline uint8_t & Peek(uint8_t addr) {
+	return test_mem[addr];
+}
+inline uint8_t & Peek(uint16_t addr) {
+	return test_mem[addr];
+}
+inline uint16_t PeekW(uint16_t addr) {
+	return Peek(addr) | (Peek((uint16_t) (addr + 1)) << 8);
+}
+inline uint8_t Load(uint16_t addr) {
+	return test_mem[addr];
+}
+inline void Store(uint16_t addr, uint8_t value) {
+	test_mem[addr] = value;
+}
+
+uint8_t* TestMemory() {
+	return test_mem;
+}
+
+void TestReset(uint16_t pc) {
+	reg_pc = pc;
+	reg_a = reg_x = reg_y = 0;
+	reg_ps = 0x24;
+	reg_sp = 0xFF;
+	cycles = 0;
+	test_trapped = false;
+	test_last_pc = pc ^ 1;
+}
+
+// Runs until the program jumps or branches to itself. Returns false if
+// max_slices of 1000ms each elapse first.
+bool TestRunUntilTrap(uint32_t max_slices, uint16_t* trap_pc) {
+	for (uint32_t i = 0; i < max_slices && !test_trapped; i++) {
+		RunTimeSlice(1000, false);
+	}
+	*trap_pc = reg_pc;
+	return test_trapped;
+}
+#else
 inline uint8_t & Peek(uint8_t addr) {
 	return ram_buff[addr];
 }
@@ -536,7 +585,7 @@ inline void Store(uint16_t addr, uint8_t value) {
                 if (fp_type == 1) {
                     fp_bank_idx = bank_idx;
                     fp_bak1 = bank[0x4000];
-                    fp_bak1 = bank[0x4001];
+                    fp_bak2 = bank[0x4001];
                 }
                 fp_step = 3;
                 return;
@@ -602,13 +651,14 @@ inline void Store(uint16_t addr, uint8_t value) {
     }
     printf("error occurs when operate in flash!");
 }
+#endif // NC1020_CPU_TEST
 
 void Initialize(WqxRom rom) {
     nc1020_rom = rom;
 	for (uint32_t i=0; i<0x100; i++) {
 		rom_volume0[i] = rom_buff + (0x8000 * i);
 		rom_volume1[i] = rom_buff + (0x8000 * (0x100 + i));
-		rom_volume1[i] = rom_buff + (0x8000 * (0x200 + i));
+		rom_volume2[i] = rom_buff + (0x8000 * (0x200 + i));
 	}
 	for (uint32_t i=0; i<0x20; i++) {
 		nor_banks[i] = nor_buff + (0x8000 * i);
@@ -712,11 +762,17 @@ void LoadStates(){
 	SwitchVolume();
 }
 
+bool SaveStatesTo(const string& path){
+	FILE* file = fopen(path.c_str(), "wb");
+	if (file == NULL) {
+		return false;
+	}
+	bool ok = fwrite(&nc1020_states, 1, sizeof(nc1020_states), file) == sizeof(nc1020_states);
+	return fclose(file) == 0 && ok;
+}
+
 void SaveStates(){
-	FILE* file = fopen(nc1020_rom.statesPath.c_str(), "wb");
-	fwrite(&nc1020_states, 1, sizeof(nc1020_states), file);
-	fflush(file);
-	fclose(file);
+	SaveStatesTo(nc1020_rom.statesPath);
 }
 
 void LoadNC1020(){
@@ -773,17 +829,98 @@ bool CopyLcdBuffer(uint8_t* buffer){
 	return true;
 }
 
+// ADC and SBC, including NMOS 6502 decimal mode. In decimal mode the
+// Z flag comes from the binary result; N and V come from the intermediate
+// result for ADC and from the binary result for SBC.
+static inline void Adc(uint8_t& reg_a, uint8_t& reg_ps, uint8_t tmp1) {
+	int16_t tmp2 = reg_a + tmp1 + (reg_ps & 0x01);
+	uint8_t tmp3 = tmp2 & 0xFF;
+	if (!(reg_ps & 0x08)) {
+		reg_ps &= 0x3C;
+		reg_ps |= (tmp3 & 0x80) | (!tmp3 << 1) | (tmp2 > 0xFF)
+				| (((reg_a ^ tmp1 ^ 0x80) & (reg_a ^ tmp3) & 0x80) >> 1);
+		reg_a = tmp3;
+		return;
+	}
+	int lo = (reg_a & 0x0F) + (tmp1 & 0x0F) + (reg_ps & 0x01);
+	if (lo > 0x09) {
+		lo += 0x06;
+	}
+	int hi = (reg_a >> 4) + (tmp1 >> 4) + (lo > 0x0F);
+	uint8_t mid = (uint8_t)(hi << 4);
+	reg_ps &= 0x3C;
+	reg_ps |= (mid & 0x80) | (!tmp3 << 1)
+			| (((reg_a ^ tmp1 ^ 0x80) & (reg_a ^ mid) & 0x80) >> 1);
+	if (hi > 0x09) {
+		hi += 0x06;
+	}
+	reg_ps |= (hi > 0x0F);
+	reg_a = (uint8_t)((hi << 4) | (lo & 0x0F));
+}
+
+static inline void Sbc(uint8_t& reg_a, uint8_t& reg_ps, uint8_t tmp1) {
+	int16_t tmp2 = reg_a - tmp1 + (reg_ps & 0x01) - 1;
+	uint8_t tmp3 = tmp2 & 0xFF;
+	bool decimal = reg_ps & 0x08;
+	int lo = (reg_a & 0x0F) - (tmp1 & 0x0F) + (reg_ps & 0x01) - 1;
+	reg_ps &= 0x3C;
+	reg_ps |= (tmp3 & 0x80) | (!tmp3 << 1) | (tmp2 >= 0)
+			| (((reg_a ^ tmp1) & (reg_a ^ tmp3) & 0x80) >> 1);
+	if (!decimal) {
+		reg_a = tmp3;
+		return;
+	}
+	int hi = (reg_a >> 4) - (tmp1 >> 4) - (lo < 0);
+	if (lo < 0) {
+		lo -= 0x06;
+	}
+	if (hi < 0) {
+		hi -= 0x06;
+	}
+	reg_a = (uint8_t)((hi << 4) | (lo & 0x0F));
+}
+
+#ifdef NC1020_PROFILE
+static uint64_t profile_ops[0x100];
+static uint64_t profile_decimal_ops[0x100];
+
+static void ProfileInstruction(uint8_t op, uint8_t ps) {
+	profile_ops[op]++;
+	if (ps & 0x08) {
+		profile_decimal_ops[op]++;
+	}
+}
+
+void PrintProfile() {
+	fprintf(stderr, "opcode executions (op count [count with D flag set]):\n");
+	for (int i = 0; i < 0x100; i++) {
+		if (profile_ops[i]) {
+			fprintf(stderr, "%02X %llu %llu\n", i,
+				(unsigned long long)profile_ops[i],
+				(unsigned long long)profile_decimal_ops[i]);
+		}
+	}
+}
+#endif
+
 void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 	uint32_t end_cycles = time_slice * CYCLES_MS;
-	register uint32_t cycles = wqx::cycles;
-	register uint16_t reg_pc = wqx::reg_pc;
-	register uint8_t reg_a = wqx::reg_a;
-	register uint8_t reg_ps = wqx::reg_ps;
-	register uint8_t reg_x = wqx::reg_x;
-	register uint8_t reg_y = wqx::reg_y;
-	register uint8_t reg_sp = wqx::reg_sp;
+	uint32_t cycles = wqx::cycles;
+	uint16_t reg_pc = wqx::reg_pc;
+	uint8_t reg_a = wqx::reg_a;
+	uint8_t reg_ps = wqx::reg_ps;
+	uint8_t reg_x = wqx::reg_x;
+	uint8_t reg_y = wqx::reg_y;
+	uint8_t reg_sp = wqx::reg_sp;
 
 	while (cycles < end_cycles) {
+#ifdef NC1020_CPU_TEST
+		if (reg_pc == test_last_pc) {
+			test_trapped = true;
+			break;
+		}
+		test_last_pc = reg_pc;
+#endif
 //#ifdef DEBUG
 //		if (executed_insts == 2792170) {
 //			printf("debug start!\n");
@@ -828,13 +965,17 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 //			printf("ok\n");
 //		}
 //#endif
+#ifdef NC1020_PROFILE
+		ProfileInstruction(Peek(reg_pc), reg_ps);
+#endif
 		switch (Peek(reg_pc++)) {
 		case 0x00: {
 			reg_pc++;
 			stack[reg_sp--] = reg_pc >> 8;
 			stack[reg_sp--] = reg_pc & 0xFF;
 			reg_ps |= 0x10;
-			stack[reg_sp--] = reg_ps;
+			// BRK pushes the B and unused bits as 1.
+			stack[reg_sp--] = reg_ps | 0x30;
 			reg_ps |= 0x04;
 			reg_pc = PeekW(IRQ_VEC);
 			cycles += 7;
@@ -849,12 +990,21 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x02: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x03: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x04: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x05: {
@@ -877,10 +1027,14 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x07: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x08: {
-			stack[reg_sp--] = reg_ps;
+			// PHP always pushes the B and unused bits as 1.
+			stack[reg_sp--] = reg_ps | 0x30;
 			cycles += 3;
 		}
 			break;
@@ -901,9 +1055,15 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x0B: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x0C: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x0D: {
@@ -928,6 +1088,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x0F: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x10: {
@@ -952,12 +1115,21 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x12: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x13: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x14: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x15: {
@@ -980,6 +1152,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x17: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x18: {
@@ -999,12 +1174,21 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x1A: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x1B: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x1C: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x1D: {
@@ -1032,6 +1216,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x1F: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x20: {
@@ -1053,9 +1240,15 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x22: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x23: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x24: {
@@ -1085,6 +1278,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x27: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x28: {
@@ -1109,6 +1305,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x2B: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x2C: {
@@ -1141,6 +1340,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x2F: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x30: {
@@ -1165,12 +1367,21 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x32: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x33: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x34: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x35: {
@@ -1192,6 +1403,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x37: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x38: {
@@ -1211,12 +1425,21 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x3A: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x3B: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x3C: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x3D: {
@@ -1243,6 +1466,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x3F: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x40: {
@@ -1261,12 +1487,21 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x42: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x43: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x44: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x45: {
@@ -1289,6 +1524,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x47: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x48: {
@@ -1313,6 +1551,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x4B: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x4C: {
@@ -1344,6 +1585,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x4F: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x50: {
@@ -1368,12 +1612,21 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x52: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x53: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x54: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x55: {
@@ -1396,6 +1649,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x57: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x58: {
@@ -1415,12 +1671,21 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x5A: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x5B: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x5C: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x5D: {
@@ -1448,6 +1713,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x5F: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x60: {
@@ -1459,34 +1727,31 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 			break;
 		case 0x61: {
 			uint16_t addr = PeekW((Peek(reg_pc++) + reg_x) & 0xFF);
-			uint8_t tmp1 = Load(addr);
-			int16_t tmp2 = reg_a + tmp1 + (reg_ps & 0x01);
-			uint8_t tmp3 = tmp2 & 0xFF;
-			reg_ps &= 0x3C;
-			reg_ps |= (tmp3 & 0x80) | (!tmp3 << 1) | (tmp2 > 0xFF)
-					| (((reg_a ^ tmp1 ^ 0x80) & (reg_a ^ tmp3) & 0x80) >> 1);
-			reg_a = tmp3;
+			Adc(reg_a, reg_ps, Load(addr));
 			cycles += 6;
 		}
 			break;
 		case 0x62: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x63: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x64: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x65: {
 			uint16_t addr = Peek(reg_pc++);
-			uint8_t tmp1 = Load(addr);
-			int16_t tmp2 = reg_a + tmp1 + (reg_ps & 0x01);
-			uint8_t tmp3 = tmp2 & 0xFF;
-			reg_ps &= 0x3C;
-			reg_ps |= (tmp3 & 0x80) | (!tmp3 << 1) | (tmp2 > 0xFF)
-					| (((reg_a ^ tmp1 ^ 0x80) & (reg_a ^ tmp3) & 0x80) >> 1);
-			reg_a = tmp3;
+			Adc(reg_a, reg_ps, Load(addr));
 			cycles += 3;
 		}
 			break;
@@ -1501,6 +1766,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x67: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x68: {
@@ -1512,13 +1780,7 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 			break;
 		case 0x69: {
 			uint16_t addr = reg_pc++;
-			uint8_t tmp1 = Load(addr);
-			int16_t tmp2 = reg_a + tmp1 + (reg_ps & 0x01);
-			uint8_t tmp3 = tmp2 & 0xFF;
-			reg_ps &= 0x3C;
-			reg_ps |= (tmp3 & 0x80) | (!tmp3 << 1) | (tmp2 > 0xFF)
-					| (((reg_a ^ tmp1 ^ 0x80) & (reg_a ^ tmp3) & 0x80) >> 1);
-			reg_a = tmp3;
+			Adc(reg_a, reg_ps, Load(addr));
 			cycles += 2;
 		}
 			break;
@@ -1531,6 +1793,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x6B: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x6C: {
@@ -1543,13 +1808,7 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		case 0x6D: {
 			uint16_t addr = PeekW(reg_pc);
 			reg_pc += 2;
-			uint8_t tmp1 = Load(addr);
-			int16_t tmp2 = reg_a + tmp1 + (reg_ps & 0x01);
-			uint8_t tmp3 = tmp2 & 0xFF;
-			reg_ps &= 0x3C;
-			reg_ps |= (tmp3 & 0x80) | (!tmp3 << 1) | (tmp2 > 0xFF)
-					| (((reg_a ^ tmp1 ^ 0x80) & (reg_a ^ tmp3) & 0x80) >> 1);
-			reg_a = tmp3;
+			Adc(reg_a, reg_ps, Load(addr));
 			cycles += 4;
 		}
 			break;
@@ -1565,6 +1824,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x6F: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x70: {
@@ -1582,34 +1844,31 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 			cycles += !!(((addr & 0xFF) + reg_y) & 0xFF00);
 			addr += reg_y;
 			reg_pc++;
-			uint8_t tmp1 = Load(addr);
-			int16_t tmp2 = reg_a + tmp1 + (reg_ps & 0x01);
-			uint8_t tmp3 = tmp2 & 0xFF;
-			reg_ps &= 0x3C;
-			reg_ps |= (tmp3 & 0x80) | (!tmp3 << 1) | (tmp2 > 0xFF)
-					| (((reg_a ^ tmp1 ^ 0x80) & (reg_a ^ tmp3) & 0x80) >> 1);
-			reg_a = tmp3;
+			Adc(reg_a, reg_ps, Load(addr));
 			cycles += 5;
 		}
 			break;
 		case 0x72: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x73: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x74: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x75: {
 			uint16_t addr = (Peek(reg_pc++) + reg_x) & 0xFF;
-			uint8_t tmp1 = Load(addr);
-			int16_t tmp2 = reg_a + tmp1 + (reg_ps & 0x01);
-			uint8_t tmp3 = tmp2 & 0xFF;
-			reg_ps &= 0x3C;
-			reg_ps |= (tmp3 & 0x80) | (!tmp3 << 1) | (tmp2 > 0xFF)
-					| (((reg_a ^ tmp1 ^ 0x80) & (reg_a ^ tmp3) & 0x80) >> 1);
-			reg_a = tmp3;
+			Adc(reg_a, reg_ps, Load(addr));
 			cycles += 4;
 		}
 			break;
@@ -1624,6 +1883,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x77: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x78: {
@@ -1636,23 +1898,26 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 			cycles += !!(((addr & 0xFF) + reg_y) & 0xFF00);
 			addr += reg_y;
 			reg_pc += 2;
-			uint8_t tmp1 = Load(addr);
-			int16_t tmp2 = reg_a + tmp1 + (reg_ps & 0x01);
-			uint8_t tmp3 = tmp2 & 0xFF;
-			reg_ps &= 0x3C;
-			reg_ps |= (tmp3 & 0x80) | (!tmp3 << 1) | (tmp2 > 0xFF)
-					| (((reg_a ^ tmp1 ^ 0x80) & (reg_a ^ tmp3) & 0x80) >> 1);
-			reg_a = tmp3;
+			Adc(reg_a, reg_ps, Load(addr));
 			cycles += 4;
 		}
 			break;
 		case 0x7A: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x7B: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x7C: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x7D: {
@@ -1660,13 +1925,7 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 			cycles += !!(((addr & 0xFF) + reg_x) & 0xFF00);
 			addr += reg_x;
 			reg_pc += 2;
-			uint8_t tmp1 = Load(addr);
-			int16_t tmp2 = reg_a + tmp1 + (reg_ps & 0x01);
-			uint8_t tmp3 = tmp2 & 0xFF;
-			reg_ps &= 0x3C;
-			reg_ps |= (tmp3 & 0x80) | (!tmp3 << 1) | (tmp2 > 0xFF)
-					| (((reg_a ^ tmp1 ^ 0x80) & (reg_a ^ tmp3) & 0x80) >> 1);
-			reg_a = tmp3;
+			Adc(reg_a, reg_ps, Load(addr));
 			cycles += 4;
 		}
 			break;
@@ -1683,9 +1942,15 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x7F: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x80: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x81: {
@@ -1695,9 +1960,15 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x82: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x83: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x84: {
@@ -1719,6 +1990,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x87: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x88: {
@@ -1729,6 +2003,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x89: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x8A: {
@@ -1739,6 +2016,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x8B: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x8C: {
@@ -1763,6 +2043,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x8F: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x90: {
@@ -1784,9 +2067,15 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x92: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x93: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x94: {
@@ -1808,6 +2097,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x97: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x98: {
@@ -1831,9 +2123,15 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x9B: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x9C: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x9D: {
@@ -1845,9 +2143,15 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0x9E: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0x9F: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xA0: {
@@ -1875,6 +2179,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xA3: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xA4: {
@@ -1902,6 +2209,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xA7: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xA8: {
@@ -1927,6 +2237,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xAB: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xAC: {
@@ -1957,6 +2270,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xAF: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xB0: {
@@ -1981,9 +2297,15 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xB2: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xB3: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xB4: {
@@ -2011,6 +2333,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xB7: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xB8: {
@@ -2037,6 +2362,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xBB: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xBC: {
@@ -2073,6 +2401,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xBF: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xC0: {
@@ -2094,9 +2425,15 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xC2: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xC3: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xC4: {
@@ -2127,6 +2464,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xC7: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xC8: {
@@ -2153,6 +2493,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xCB: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xCC: {
@@ -2186,6 +2529,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xCF: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xD0: {
@@ -2211,12 +2557,21 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xD2: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xD3: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xD4: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xD5: {
@@ -2238,6 +2593,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xD7: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xD8: {
@@ -2258,12 +2616,21 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xDA: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xDB: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xDC: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xDD: {
@@ -2290,6 +2657,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xDF: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xE0: {
@@ -2303,20 +2673,20 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 			break;
 		case 0xE1: {
 			uint16_t addr = PeekW((Peek(reg_pc++) + reg_x) & 0xFF);
-			uint8_t tmp1 = Load(addr);
-			int16_t tmp2 = reg_a - tmp1 + (reg_ps & 0x01) - 1;
-			uint8_t tmp3 = tmp2 & 0xFF;
-			reg_ps &= 0x3C;
-			reg_ps |= (tmp3 & 0x80) | (!tmp3 << 1) | (tmp2 >= 0)
-					| (((reg_a ^ tmp1) & (reg_a ^ tmp3) & 0x80) >> 1);
-			reg_a = tmp3;
+			Sbc(reg_a, reg_ps, Load(addr));
 			cycles += 6;
 		}
 			break;
 		case 0xE2: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xE3: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xE4: {
@@ -2330,13 +2700,7 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 			break;
 		case 0xE5: {
 			uint16_t addr = Peek(reg_pc++);
-			uint8_t tmp1 = Load(addr);
-			int16_t tmp2 = reg_a - tmp1 + (reg_ps & 0x01) - 1;
-			uint8_t tmp3 = tmp2 & 0xFF;
-			reg_ps &= 0x3C;
-			reg_ps |= (tmp3 & 0x80) | (!tmp3 << 1) | (tmp2 >= 0)
-					| (((reg_a ^ tmp1) & (reg_a ^ tmp3) & 0x80) >> 1);
-			reg_a = tmp3;
+			Sbc(reg_a, reg_ps, Load(addr));
 			cycles += 3;
 		}
 			break;
@@ -2350,6 +2714,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xE7: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xE8: {
@@ -2361,13 +2728,7 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 			break;
 		case 0xE9: {
 			uint16_t addr = reg_pc++;
-			uint8_t tmp1 = Load(addr);
-			int16_t tmp2 = reg_a - tmp1 + (reg_ps & 0x01) - 1;
-			uint8_t tmp3 = tmp2 & 0xFF;
-			reg_ps &= 0x3C;
-			reg_ps |= (tmp3 & 0x80) | (!tmp3 << 1) | (tmp2 >= 0)
-					| (((reg_a ^ tmp1) & (reg_a ^ tmp3) & 0x80) >> 1);
-			reg_a = tmp3;
+			Sbc(reg_a, reg_ps, Load(addr));
 			cycles += 2;
 		}
 			break;
@@ -2376,6 +2737,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xEB: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xEC: {
@@ -2391,13 +2755,7 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		case 0xED: {
 			uint16_t addr = PeekW(reg_pc);
 			reg_pc += 2;
-			uint8_t tmp1 = Load(addr);
-			int16_t tmp2 = reg_a - tmp1 + (reg_ps & 0x01) - 1;
-			uint8_t tmp3 = tmp2 & 0xFF;
-			reg_ps &= 0x3C;
-			reg_ps |= (tmp3 & 0x80) | (!tmp3 << 1) | (tmp2 >= 0)
-					| (((reg_a ^ tmp1) & (reg_a ^ tmp3) & 0x80) >> 1);
-			reg_a = tmp3;
+			Sbc(reg_a, reg_ps, Load(addr));
 			cycles += 4;
 		}
 			break;
@@ -2412,6 +2770,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xEF: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xF0: {
@@ -2429,34 +2790,31 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 			cycles += !!(((addr & 0xFF) + reg_y) & 0xFF00);
 			addr += reg_y;
 			reg_pc++;
-			uint8_t tmp1 = Load(addr);
-			int16_t tmp2 = reg_a - tmp1 + (reg_ps & 0x01) - 1;
-			uint8_t tmp3 = tmp2 & 0xFF;
-			reg_ps &= 0x3C;
-			reg_ps |= (tmp3 & 0x80) | (!tmp3 << 1) | (tmp2 >= 0)
-					| (((reg_a ^ tmp1) & (reg_a ^ tmp3) & 0x80) >> 1);
-			reg_a = tmp3;
+			Sbc(reg_a, reg_ps, Load(addr));
 			cycles += 5;
 		}
 			break;
 		case 0xF2: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xF3: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xF4: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xF5: {
 			uint16_t addr = (Peek(reg_pc++) + reg_x) & 0xFF;
-			uint8_t tmp1 = Load(addr);
-			int16_t tmp2 = reg_a - tmp1 + (reg_ps & 0x01) - 1;
-			uint8_t tmp3 = tmp2 & 0xFF;
-			reg_ps &= 0x3C;
-			reg_ps |= (tmp3 & 0x80) | (!tmp3 << 1) | (tmp2 >= 0)
-					| (((reg_a ^ tmp1) & (reg_a ^ tmp3) & 0x80) >> 1);
-			reg_a = tmp3;
+			Sbc(reg_a, reg_ps, Load(addr));
 			cycles += 4;
 		}
 			break;
@@ -2470,6 +2828,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xF7: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xF8: {
@@ -2482,23 +2843,26 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 			cycles += !!(((addr & 0xFF) + reg_y) & 0xFF00);
 			addr += reg_y;
 			reg_pc += 2;
-			uint8_t tmp1 = Load(addr);
-			int16_t tmp2 = reg_a - tmp1 + (reg_ps & 0x01) - 1;
-			uint8_t tmp3 = tmp2 & 0xFF;
-			reg_ps &= 0x3C;
-			reg_ps |= (tmp3 & 0x80) | (!tmp3 << 1) | (tmp2 >= 0)
-					| (((reg_a ^ tmp1) & (reg_a ^ tmp3) & 0x80) >> 1);
-			reg_a = tmp3;
+			Sbc(reg_a, reg_ps, Load(addr));
 			cycles += 4;
 		}
 			break;
 		case 0xFA: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xFB: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xFC: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		case 0xFD: {
@@ -2506,13 +2870,7 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 			cycles += !!(((addr & 0xFF) + reg_x) & 0xFF00);
 			addr += reg_x;
 			reg_pc += 2;
-			uint8_t tmp1 = Load(addr);
-			int16_t tmp2 = reg_a - tmp1 + (reg_ps & 0x01) - 1;
-			uint8_t tmp3 = tmp2 & 0xFF;
-			reg_ps &= 0x3C;
-			reg_ps |= (tmp3 & 0x80) | (!tmp3 << 1) | (tmp2 >= 0)
-					| (((reg_a ^ tmp1) & (reg_a ^ tmp3) & 0x80) >> 1);
-			reg_a = tmp3;
+			Sbc(reg_a, reg_ps, Load(addr));
 			cycles += 4;
 		}
 			break;
@@ -2528,6 +2886,9 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 		}
 			break;
 		case 0xFF: {
+			// Undefined opcode: treat as a 1-byte NOP. Charging cycles keeps
+			// RunTimeSlice from spinning forever on a run of them.
+			cycles += 2;
 		}
 			break;
 		}
@@ -2557,6 +2918,7 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 //			}
 //		}
 //#else
+#ifndef NC1020_CPU_TEST
 		if (cycles >= timer0_cycles) {
 			timer0_cycles += CYCLES_TIMER0;
 			timer0_toggle = !timer0_toggle;
@@ -2598,6 +2960,7 @@ void RunTimeSlice(uint32_t time_slice, bool speed_up) {
 				should_irq = true;
 			}
 		}
+#endif // NC1020_CPU_TEST
 //#endif
 	}
 
